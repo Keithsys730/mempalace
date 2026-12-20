@@ -2,10 +2,12 @@
 
 import os
 import json
+import math
 import time
 import copy
 import uuid
 import tempfile
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 import filelock
@@ -99,7 +101,7 @@ def _atomic_write_json(filepath: str, data: Any, indent: int = 2):
     fd, temp_path = tempfile.mkstemp(dir=dir_name, prefix=prefix)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=indent)
+            json.dump(data, f, ensure_ascii=False, indent=indent, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp_path, filepath)
@@ -110,6 +112,149 @@ def _atomic_write_json(filepath: str, data: Any, indent: int = 2):
             except OSError:
                 pass
         raise
+
+
+_MAX_MANIFEST_BYTES = 1024 * 1024  # 1 MiB cap for local manifest inspection
+
+
+def _validate_timestamp(value: Any, field_name: str) -> float:
+    """Validate an optional epoch timestamp (reject bool, OverflowError, NaN, inf, and negative)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MemPalaceError(f"Invalid '{field_name}' timestamp: {value!r}")
+    try:
+        ts = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise MemPalaceError(f"Invalid '{field_name}' timestamp: {value!r}") from exc
+    if not math.isfinite(ts) or ts < 0:
+        raise MemPalaceError(f"Invalid '{field_name}' timestamp (must be finite non-negative): {value!r}")
+    return ts
+
+
+def _read_bounded_bytes(
+    path: Path,
+    allowed_root: Optional[Path] = None,
+    max_bytes: int = _MAX_MANIFEST_BYTES,
+) -> Optional[bytes]:
+    try:
+        resolved = path.resolve()
+        if allowed_root is not None and not resolved.is_relative_to(allowed_root):
+            return None
+        if not resolved.is_file():
+            return None
+        with open(resolved, "rb") as f:
+            data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None
+        return data
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _inspect_workspace_project(child: Path, ws_root: Path) -> Optional[Dict[str, Any]]:
+    """Inspect a direct child directory of ws_root and extract topology metadata.
+
+    Pure read-only stdlib inspection. Returns None if child does not qualify, self-loops, or escapes ws_root.
+    """
+    try:
+        resolved = child.resolve()
+        if not resolved.is_dir() or resolved == ws_root or not resolved.is_relative_to(ws_root):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+    has_git = (resolved / ".git").exists()
+    pyproject_path = resolved / "pyproject.toml"
+    pkg_json_path = resolved / "package.json"
+    cargo_path = resolved / "Cargo.toml"
+    go_mod_path = resolved / "go.mod"
+
+    has_pyproject = pyproject_path.is_file()
+    has_pkg_json = pkg_json_path.is_file()
+    has_cargo = cargo_path.is_file()
+    has_go_mod = go_mod_path.is_file()
+
+    if not (has_git or has_pyproject or has_pkg_json or has_cargo or has_go_mod):
+        return None
+
+    node_type = "repo" if has_git else "package"
+    apis: List[str] = []
+    pyproject_data: Dict[str, Any] = {}
+    pkg_data: Dict[str, Any] = {}
+
+    if has_pyproject:
+        raw = _read_bounded_bytes(pyproject_path, allowed_root=resolved)
+        if raw is not None:
+            try:
+                parsed = tomllib.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    pyproject_data = parsed
+            except (tomllib.TOMLDecodeError, ValueError, RecursionError):
+                pass
+        project_sec = pyproject_data.get("project")
+        if isinstance(project_sec, dict):
+            scripts = project_sec.get("scripts")
+            if isinstance(scripts, dict):
+                apis.extend(str(k).strip() for k in scripts.keys() if str(k).strip())
+            proj_name = project_sec.get("name")
+            if isinstance(proj_name, str) and proj_name.strip() and proj_name.strip() != child.name:
+                apis.append(proj_name.strip())
+
+    if has_pkg_json:
+        raw = _read_bounded_bytes(pkg_json_path, allowed_root=resolved)
+        if raw is not None:
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    pkg_data = parsed
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                pass
+        bin_field = pkg_data.get("bin")
+        if isinstance(bin_field, dict):
+            apis.extend(str(k).strip() for k in bin_field.keys() if str(k).strip())
+        elif isinstance(bin_field, str) and bin_field.strip():
+            apis.append(child.name)
+
+    if (resolved / "SKILL.md").is_file():
+        apis.append("skill")
+
+    skills_dir = resolved / "skills"
+    if skills_dir.is_dir():
+        try:
+            for sub in sorted(skills_dir.iterdir()):
+                if sub.is_dir() and not sub.name.startswith(".") and (sub / "SKILL.md").is_file():
+                    apis.append(sub.name)
+        except OSError:
+            pass
+
+    key_apis = sorted({a for a in apis if a})[:8]
+
+    verification_cmd: Optional[str] = None
+    has_tests_dir = (resolved / "tests").is_dir()
+    venv_python = resolved / ".venv" / "Scripts" / "python.exe"
+    has_pytest_cfg = (resolved / "pytest.ini").is_file() or bool(
+        isinstance(pyproject_data.get("tool"), dict)
+        and "pytest" in pyproject_data["tool"]
+    )
+    scripts_sec = pkg_data.get("scripts")
+    test_cmd = scripts_sec.get("test") if isinstance(scripts_sec, dict) else None
+    if venv_python.is_file() and has_tests_dir:
+        verification_cmd = ".venv/Scripts/python -m pytest -q"
+    elif has_tests_dir or has_pytest_cfg:
+        verification_cmd = "python -m pytest -q"
+    elif isinstance(test_cmd, str) and test_cmd.strip():
+        verification_cmd = "npm test"
+    elif has_cargo:
+        verification_cmd = "cargo test"
+    elif has_go_mod:
+        verification_cmd = "go test ./..."
+
+    return {
+        "name": child.name,
+        "path": child.name,
+        "node_type": node_type,
+        "key_apis": key_apis,
+        "verification_command": verification_cmd,
+    }
 
 
 def apply_event(state: DecisionStackState, event: DecisionEvent, verify_hash: bool = True) -> DecisionStackState:
@@ -573,8 +718,14 @@ class MemoryPalace:
         path: str,
         node_type: str = "repo",
         key_apis: List[str] = None,
-        verification_cmd: str = None
+        verification_cmd: str = None,
+        last_verified_at: Optional[float] = None
     ) -> TopologyNode:
+        validated_ts = (
+            _validate_timestamp(last_verified_at, "last_verified_at")
+            if last_verified_at is not None
+            else None
+        )
         with self._acquire_lock():
             self._load_topology()
             node = TopologyNode(
@@ -582,7 +733,8 @@ class MemoryPalace:
                 path=path,
                 node_type=node_type,
                 key_apis=key_apis or [],
-                verification_command=verification_cmd
+                verification_command=verification_cmd,
+                last_verified_at=validated_ts
             )
             self._topology[name] = node
             ws_root = get_workspace_root()
@@ -591,6 +743,140 @@ class MemoryPalace:
                 _dump_topology_portable(self._topology, ws_root)
             )
             return node.model_copy(deep=True)
+
+    def _read_raw_topology(self) -> Dict[str, TopologyNode]:
+        """Read topology.json without rebasing relative or empty paths onto get_workspace_root()."""
+        p2 = self._file_path("topology")
+        if not os.path.exists(p2):
+            return {}
+        try:
+            with open(p2, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected object in {p2}")
+            raw_nodes: Dict[str, TopologyNode] = {}
+            for k, v in data.items():
+                if not isinstance(v, dict):
+                    raise ValueError(f"Expected object entry for '{k}'")
+                raw_nodes[k] = TopologyNode(**v)
+            return raw_nodes
+        except Exception as e:
+            raise MemPalaceError(f"Fail-closed: Failed to load topology from {p2}: {e}") from e
+
+    def sync_workspace_topology(
+        self,
+        workspace_root: Optional[Path] = None,
+        prune_missing: bool = False,
+        now: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Auto-scan workspace_root and synchronize Layer 2 topology.json atomically."""
+        verified_at = _validate_timestamp(now, "now") if now is not None else time.time()
+
+        if workspace_root is None:
+            ws_root = get_workspace_root()
+        else:
+            if not isinstance(workspace_root, (str, Path)) or not str(workspace_root).strip():
+                raise MemPalaceError(f"Invalid workspace_root: {workspace_root!r}")
+            try:
+                ws_root = Path(workspace_root).resolve()
+            except (OSError, ValueError, TypeError) as exc:
+                raise MemPalaceError(f"Invalid workspace_root: {workspace_root!r}") from exc
+        if not ws_root.is_dir():
+            raise MemPalaceError(f"Workspace root directory does not exist: {ws_root}")
+
+        try:
+            children = sorted(ws_root.iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            raise MemPalaceError(f"Unable to scan workspace root {ws_root}: {exc}") from exc
+
+        discovered_entries: Dict[str, Dict[str, Any]] = {}
+        for child in children:
+            if child.name.startswith((".", "_")):
+                continue
+            if not child.is_dir():
+                continue
+            meta = _inspect_workspace_project(child, ws_root)
+            if meta is not None:
+                discovered_entries[meta["name"]] = meta
+
+        added: List[str] = []
+        updated: List[str] = []
+        pruned: List[str] = []
+
+        with self._acquire_lock():
+            raw_existing = self._read_raw_topology()
+            # Map normcase(name) -> original stored key so Windows case-folding updates instead of duplicating.
+            existing_by_norm: Dict[str, str] = {
+                os.path.normcase(k): k for k in raw_existing.keys()
+            }
+            discovered_norms: set[str] = set()
+            new_topology: Dict[str, TopologyNode] = {}
+
+            for name, meta in discovered_entries.items():
+                norm_name = os.path.normcase(name)
+                discovered_norms.add(norm_name)
+                orig_key = existing_by_norm.get(norm_name)
+                existing = raw_existing.get(orig_key) if orig_key is not None else None
+                if existing is None:
+                    added.append(name)
+                    final_apis = meta["key_apis"]
+                    final_verify = meta["verification_command"]
+                else:
+                    updated.append(name)
+                    final_apis = meta["key_apis"] if meta["key_apis"] else list(existing.key_apis)
+                    final_verify = (
+                        meta["verification_command"]
+                        if meta["verification_command"] is not None
+                        else existing.verification_command
+                    )
+                new_topology[name] = TopologyNode(
+                    name=name,
+                    path=meta["path"],
+                    node_type=meta["node_type"],
+                    key_apis=final_apis,
+                    verification_command=final_verify,
+                    last_verified_at=verified_at,
+                )
+
+            for existing_name, node in raw_existing.items():
+                if os.path.normcase(existing_name) in discovered_norms:
+                    continue
+                if not prune_missing:
+                    new_topology[existing_name] = node
+                    continue
+                raw_path = (node.path or "").strip()
+                keep = False
+                if raw_path:
+                    try:
+                        if os.path.isabs(raw_path):
+                            cand = Path(raw_path).resolve()
+                            keep = cand.is_dir() and cand != ws_root and cand.is_relative_to(ws_root)
+                        else:
+                            cand = (ws_root / raw_path).resolve()
+                            keep = cand.is_dir() and cand != ws_root and cand.is_relative_to(ws_root)
+                    except (OSError, ValueError, RuntimeError):
+                        keep = False
+                if keep:
+                    new_topology[existing_name] = node
+                else:
+                    pruned.append(existing_name)
+
+            _atomic_write_json(
+                self._file_path("topology"),
+                _dump_topology_portable(new_topology, ws_root)
+            )
+            self._topology = new_topology
+            total = len(self._topology)
+
+        return {
+            "workspace_root": str(ws_root),
+            "discovered": sorted(discovered_entries.keys()),
+            "added": sorted(added),
+            "updated": sorted(updated),
+            "pruned": sorted(pruned),
+            "total": total,
+            "verified_at": verified_at,
+        }
 
     # Layer 3 Operations (Event-Sourced Stack Semantics)
     def push_decision(
