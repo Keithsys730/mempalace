@@ -66,6 +66,12 @@ def main():
     # bootstrap
     subparsers.add_parser("bootstrap", help="Populate Layer 1 & 2 with current workspace defaults")
 
+    # sync-topology
+    sync_p = subparsers.add_parser("sync-topology", help="Auto-scan workspace repos/manifests and refresh Layer 2 topology")
+    sync_p.add_argument("--workspace", "-w", default=None, help="Workspace root directory to scan (defaults to dynamic resolution)")
+    sync_p.add_argument("--prune", action="store_true", help="Remove stale topology nodes whose directories no longer exist")
+    sync_p.add_argument("--json", action="store_true", help="Output summary as JSON")
+
     # push-decision
     push_p = subparsers.add_parser("push-decision", help="Push a decision frame onto the Layer 3 stack (emits DECISION_PUSHED)")
     push_p.add_argument("--topic", "-t", required=True, help="Topic of the decision")
@@ -149,6 +155,23 @@ def main():
         palace.register_topology_node("mempalace", "mempalace", "repo", ["event replay", "supervisor"], "pytest tests -v")
 
         print("✅ MemPalace 預設規約與專案拓撲初始化完成！")
+        return
+
+    elif args.command == "sync-topology":
+        summary = palace.sync_workspace_topology(
+            workspace_root=args.workspace,
+            prune_missing=args.prune,
+        )
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"✅ 拓撲自動掃描完成：{summary['total']} 個節點 "
+                f"(+{len(summary['added'])} / ~{len(summary['updated'])} / -{len(summary['pruned'])})"
+            )
+            print(f"   Workspace: {summary['workspace_root']}")
+            if summary["pruned"]:
+                print(f"   Pruned: {', '.join(summary['pruned'])}")
         return
 
     elif args.command == "push-decision":

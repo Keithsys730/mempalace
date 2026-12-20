@@ -8,3 +8,4 @@ env/
 venv/
 *.log
 data/memory_store/
+.devteam/
