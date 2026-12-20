@@ -116,13 +116,51 @@ def test_sync_workspace_topology_prune_missing_and_escape_guard(
     (outside / ".git").mkdir(parents=True)
 
     store = tmp_path / "store"
-    palace = MemoryPalace(store_dir=str(store))
-    palace.register_topology_node("prompt-pin", "prompt-pin", "repo", ["proxy"], "pytest")
-    palace.register_topology_node("escape-node", "../outside", "repo", [], None)
-    palace.register_topology_node("empty-path", "", "repo", [], None)
-    palace.register_topology_node("alive-repo", "alive-repo", "repo", ["existing-api"], "pytest")
+    store.mkdir(parents=True)
+    # Write raw topology.json directly so register_topology_node/_load_topology cannot pre-rebase paths.
+    (store / "topology.json").write_text(
+        json.dumps(
+            {
+                "prompt-pin": {
+                    "name": "prompt-pin",
+                    "path": "prompt-pin",
+                    "node_type": "repo",
+                    "key_apis": ["proxy"],
+                    "verification_command": "pytest",
+                    "last_verified_at": None,
+                },
+                "escape-node": {
+                    "name": "escape-node",
+                    "path": "../outside",
+                    "node_type": "repo",
+                    "key_apis": [],
+                    "verification_command": None,
+                    "last_verified_at": None,
+                },
+                "empty-path": {
+                    "name": "empty-path",
+                    "path": "",
+                    "node_type": "repo",
+                    "key_apis": [],
+                    "verification_command": None,
+                    "last_verified_at": None,
+                },
+                "alive-repo": {
+                    "name": "alive-repo",
+                    "path": "alive-repo",
+                    "node_type": "repo",
+                    "key_apis": ["existing-api"],
+                    "verification_command": "pytest",
+                    "last_verified_at": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
 
-    # prune_missing=False preserves stale nodes without writing drive letters into topology.json
+    palace = MemoryPalace(store_dir=str(store))
+
+    # prune_missing=False preserves raw stale/escape/empty paths without writing drive letters into topology.json
     s_keep = palace.sync_workspace_topology(workspace_root=ws, prune_missing=False, now=1700000001.0)
     assert s_keep["pruned"] == []
     assert s_keep["updated"] == ["alive-repo"]
@@ -132,6 +170,12 @@ def test_sync_workspace_topology_prune_missing_and_escape_guard(
     assert palace.topology["alive-repo"].key_apis == ["existing-api"]
     assert palace.topology["alive-repo"].verification_command == "pytest"
     assert palace.topology["alive-repo"].last_verified_at == 1700000001.0
+
+    disk_keep_text = (store / "topology.json").read_text(encoding="utf-8")
+    assert not re.search(r"[A-Za-z]:[/\\]", disk_keep_text)
+    disk_keep = json.loads(disk_keep_text)
+    assert disk_keep["escape-node"]["path"] == "../outside"
+    assert disk_keep["empty-path"]["path"] == ""
 
     # prune_missing=True removes missing, empty, and escaping nodes (even when target exists!)
     s_prune = palace.sync_workspace_topology(workspace_root=ws, prune_missing=True, now=1700000002.0)
