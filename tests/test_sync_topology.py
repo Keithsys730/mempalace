@@ -102,13 +102,16 @@ def test_sync_workspace_topology_discovers_repos_and_manifests_with_portable_pat
     assert not re.search(r"[A-Za-z]:[/\\]", raw_json)
 
 
-def test_sync_workspace_topology_prune_missing_and_escape_guard(tmp_path: Path) -> None:
+def test_sync_workspace_topology_prune_missing_and_escape_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(ws))
     alive = ws / "alive-repo"
     (alive / ".git").mkdir(parents=True)
 
-    # Create an outside directory that ../outside would point to
+    # Create an outside directory that ../outside ACTUALLY resolves to
     outside = tmp_path / "outside"
     (outside / ".git").mkdir(parents=True)
 
@@ -116,21 +119,76 @@ def test_sync_workspace_topology_prune_missing_and_escape_guard(tmp_path: Path) 
     palace = MemoryPalace(store_dir=str(store))
     palace.register_topology_node("prompt-pin", "prompt-pin", "repo", ["proxy"], "pytest")
     palace.register_topology_node("escape-node", "../outside", "repo", [], None)
+    palace.register_topology_node("empty-path", "", "repo", [], None)
     palace.register_topology_node("alive-repo", "alive-repo", "repo", ["existing-api"], "pytest")
 
-    # prune_missing=False preserves stale nodes
+    # prune_missing=False preserves stale nodes without writing drive letters into topology.json
     s_keep = palace.sync_workspace_topology(workspace_root=ws, prune_missing=False, now=1700000001.0)
     assert s_keep["pruned"] == []
+    assert s_keep["updated"] == ["alive-repo"]
     assert "prompt-pin" in palace.topology
     assert "escape-node" in palace.topology
-    # Existing key_apis preserved when discovered list is empty
+    assert "empty-path" in palace.topology
     assert palace.topology["alive-repo"].key_apis == ["existing-api"]
+    assert palace.topology["alive-repo"].verification_command == "pytest"
     assert palace.topology["alive-repo"].last_verified_at == 1700000001.0
 
-    # prune_missing=True removes missing and escaping nodes
+    # prune_missing=True removes missing, empty, and escaping nodes (even when target exists!)
     s_prune = palace.sync_workspace_topology(workspace_root=ws, prune_missing=True, now=1700000002.0)
-    assert set(s_prune["pruned"]) == {"prompt-pin", "escape-node"}
+    assert set(s_prune["pruned"]) == {"prompt-pin", "escape-node", "empty-path"}
     assert list(palace.topology.keys()) == ["alive-repo"]
+    disk_json = (store / "topology.json").read_text(encoding="utf-8")
+    assert not re.search(r"[A-Za-z]:[/\\]", disk_json)
+
+    # Cross-workspace pruning must not rebase onto AI_WORKSPACE_DIR
+    other_ws = tmp_path / "other_ws"
+    other_ws.mkdir()
+    (other_ws / "other-repo" / ".git").mkdir(parents=True)
+    s_cross = palace.sync_workspace_topology(workspace_root=other_ws, prune_missing=True, now=1700000003.0)
+    assert s_cross["added"] == ["other-repo"]
+    assert s_cross["pruned"] == ["alive-repo"]
+    assert list(palace.topology.keys()) == ["other-repo"]
+
+
+def test_sync_workspace_topology_nested_manifests_case_folding_and_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("AI_WORKSPACE_DIR", str(ws))
+
+    # Deeply nested TOML/JSON must not raise RecursionError
+    nested = ws / "nested-repo"
+    (nested / ".git").mkdir(parents=True)
+    (nested / "pyproject.toml").write_text("a = " + "[" * 1500 + "]" * 1500, encoding="utf-8")
+    (nested / "package.json").write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+
+    # Case-folding dedup: directory 'MyRepo' vs stored 'myrepo'
+    my_repo = ws / "MyRepo"
+    (my_repo / ".git").mkdir(parents=True)
+
+    # Self-loop junction pointing to ws itself (if running on Windows)
+    import os as _os
+    import sys as _sys
+    junction_path = ws / "selfloop"
+    if _sys.platform == "win32":
+        import subprocess as _sp
+        (ws / ".git").mkdir(exist_ok=True)
+        _sp.run(["cmd", "/c", "mklink", "/J", str(junction_path), str(ws)], capture_output=True)
+
+    try:
+        store = tmp_path / "store"
+        palace = MemoryPalace(store_dir=str(store))
+        palace.register_topology_node("myrepo", "myrepo", "repo", ["old-api"], "pytest")
+
+        summary = palace.sync_workspace_topology(workspace_root=ws, prune_missing=True, now=1700000010.0)
+        assert "nested-repo" in summary["added"]
+        assert "MyRepo" in summary["updated"]
+        assert "selfloop" not in palace.topology
+        assert list(sorted(palace.topology.keys())) == ["MyRepo", "nested-repo"]
+    finally:
+        if _sys.platform == "win32" and junction_path.exists():
+            _os.rmdir(str(junction_path))
 
 
 def test_sync_workspace_topology_validation_errors(tmp_path: Path) -> None:
@@ -138,12 +196,16 @@ def test_sync_workspace_topology_validation_errors(tmp_path: Path) -> None:
     missing = tmp_path / "does-not-exist"
     with pytest.raises(MemPalaceError):
         palace.sync_workspace_topology(workspace_root=missing)
+    with pytest.raises(MemPalaceError):
+        palace.sync_workspace_topology(workspace_root="")  # type: ignore[arg-type]
 
     ws = tmp_path / "ws"
     ws.mkdir()
-    for bad_now in (-1.0, float("nan"), float("inf"), True):
+    for bad_now in (-1.0, float("nan"), float("inf"), True, 10**400):
         with pytest.raises(MemPalaceError):
             palace.sync_workspace_topology(workspace_root=ws, now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(MemPalaceError):
+            palace.register_topology_node("bad", "bad", "repo", [], None, last_verified_at=bad_now)  # type: ignore[arg-type]
 
 
 def test_register_topology_node_last_verified_at_backward_compat(tmp_path: Path) -> None:

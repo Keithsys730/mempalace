@@ -158,10 +158,14 @@ def main():
         return
 
     elif args.command == "sync-topology":
-        summary = palace.sync_workspace_topology(
-            workspace_root=args.workspace,
-            prune_missing=args.prune,
-        )
+        try:
+            summary = palace.sync_workspace_topology(
+                workspace_root=args.workspace,
+                prune_missing=args.prune,
+            )
+        except MemPalaceError as err:
+            print(f"❌ 拓撲自動掃描失敗: {err}", file=sys.stderr)
+            sys.exit(1)
         if args.json:
             print(json.dumps(summary, ensure_ascii=False, indent=2))
         else:
