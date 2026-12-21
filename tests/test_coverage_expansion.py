@@ -115,14 +115,14 @@ class TestModelsTieredL2:
 class TestSupervisorEdgeCases:
 
     def test_load_registry_corrupt_json(self, tmp_path):
-        """Lines 37-38: except block when registry JSON is corrupt."""
+        """Fail-closed: corrupt registry JSON raises MemPalaceError without wiping the file."""
         reg_file = os.path.join(tmp_path, "heartbeats.json")
-        with open(reg_file, "w") as f:
+        with open(reg_file, "w", encoding="utf-8") as f:
             f.write("not valid json {{{{")
-        sup = ProcessSupervisor(store_dir=tmp_path)
-        # _load_registry silently swallows exceptions; tasks should be empty
-        sup._load_registry()
-        assert sup.tasks == {}
+        with pytest.raises(MemPalaceError, match="Fail-closed"):
+            ProcessSupervisor(store_dir=tmp_path)
+        with open(reg_file, "r", encoding="utf-8") as f:
+            assert f.read() == "not valid json {{{{"
 
     def test_record_heartbeat_progress_epoch(self, tmp_path):
         """Line 101 (lock branch) and 111 (no-lock else): progress_epoch update."""
