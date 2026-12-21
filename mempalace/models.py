@@ -169,10 +169,11 @@ class ProcessHeartbeat(BaseModel):
     task_id: str
     role: str
     status: TaskStatus = TaskStatus.RUNNING
-    last_heartbeat: float = Field(default_factory=time.time)
+    last_heartbeat: float = Field(default_factory=time.time, allow_inf_nan=False)
     last_log_snippet: str = ""
-    timeout_seconds: float = 120.0
+    timeout_seconds: float = Field(default=120.0, allow_inf_nan=False)
     pid: Optional[int] = None
+    process_create_time: Optional[float] = Field(default=None, allow_inf_nan=False)
     progress_epoch: int = 0
 
     def to_tiered(self, level: ContextLevel = ContextLevel.L1) -> Any:
