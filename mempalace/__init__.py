@@ -21,6 +21,8 @@ from .core import (
     replay_events
 )
 from .supervisor import ProcessSupervisor
+from .fts_index import PalaceFTSIndex
+from .mcp_server import MemPalaceMCPServer
 
 __all__ = [
     "ImmutableRule",
@@ -40,4 +42,6 @@ __all__ = [
     "apply_event",
     "replay_events",
     "ProcessSupervisor",
+    "PalaceFTSIndex",
+    "MemPalaceMCPServer",
 ]
