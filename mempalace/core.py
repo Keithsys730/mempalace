@@ -516,11 +516,39 @@ class MemoryPalace:
             else:
                 self.state = replay_events(self.events, verify_hash=True)
             self._sync_materialized_stack()
+            self._last_disk_sig = self._disk_state_signature()
         elif os.path.exists(self._file_path("decision_stack")):
             # Smooth bootstrap/migration from legacy snapshot
             self._migrate_legacy_decision_stack()
         else:
             self.state = DecisionStackState()
+        self._last_disk_sig = self._disk_state_signature()
+
+    def _disk_state_signature(self) -> tuple:
+        """Return lightweight (exists, mtime_ns, size) signature for store files."""
+        paths = (
+            self._file_path("immutable_rules"),
+            self._file_path("topology"),
+            self.events_file,
+            self._file_path("decision_stack"),
+        )
+        sig = []
+        for p in paths:
+            try:
+                st = os.stat(p)
+                sig.append((True, st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append((False, 0, 0))
+        return tuple(sig)
+
+    def reload_if_changed(self) -> bool:
+        """Reload in-memory state from disk if any backing store file changed."""
+        with self._acquire_lock():
+            current_sig = self._disk_state_signature()
+            if current_sig != getattr(self, "_last_disk_sig", None):
+                self.load_all()
+                return True
+            return False
 
     def _find_latest_valid_snapshot(self, max_seq: int) -> tuple[Optional[DecisionStackState], int]:
         """Find the latest valid snapshot that matches event log hash at that sequence."""
@@ -627,10 +655,12 @@ class MemoryPalace:
             self.events = disk_events + [event]
             self.state = new_state
             self._sync_materialized_stack()
+            self._last_disk_sig = self._disk_state_signature()
 
             if self.snapshot_interval and self.state.current_seq % self.snapshot_interval == 0:
                 self.take_snapshot()
 
+            self._last_disk_sig = self._disk_state_signature()
             return event
 
     def _sync_materialized_stack(self):
@@ -682,6 +712,7 @@ class MemoryPalace:
                 _dump_topology_portable(self._topology, ws_root)
             )
             self._sync_materialized_stack()
+            self._last_disk_sig = self._disk_state_signature()
 
     # Layer 1 Operations
     def add_immutable_rule(
@@ -1626,6 +1657,20 @@ class MemoryPalace:
                     })
 
         return matches
+
+    def search_fts(
+        self,
+        query: str,
+        level: ContextLevel = ContextLevel.L1,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Search all memory layers via SQLite FTS5 BM25 relevance ranking."""
+        from .fts_index import PalaceFTSIndex
+
+        with self._acquire_lock():
+            self.reload_if_changed()
+            with PalaceFTSIndex(self.store_dir) as idx:
+                return idx.search(self, query, level=level, limit=limit)
 
 
 

@@ -17,6 +17,12 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
+    stdin_enc = getattr(sys.stdin, "encoding", None)
+    if stdin_enc and stdin_enc.lower() != "utf-8":
+        try:
+            sys.stdin.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
 
     parser = argparse.ArgumentParser(
         description="MemPalace - Multi-Agent Memory Palace & Deterministic Event Replay"
@@ -61,7 +67,12 @@ def main():
     find_p = subparsers.add_parser("find", help="Search across all memory layers for matching tokens/phrases")
     find_p.add_argument("query", help="Search query string")
     find_p.add_argument("--level", "-l", choices=["L0", "L1", "L2"], default="L1", help="Detail level")
+    find_p.add_argument("--fts", action="store_true", help="Use SQLite FTS5 BM25 search across all events")
+    find_p.add_argument("--limit", type=int, default=20, help="Maximum FTS5 results to return")
     find_p.add_argument("--json", action="store_true", help="Output as JSON")
+
+    # mcp (JSON-RPC 2.0 stdio server)
+    subparsers.add_parser("mcp", help="Run MemPalace MCP JSON-RPC 2.0 stdio server")
 
     # bootstrap
     subparsers.add_parser("bootstrap", help="Populate Layer 1 & 2 with current workspace defaults")
@@ -124,6 +135,12 @@ def main():
     args = parser.parse_args()
 
     resolved_store = get_default_store_dir(args.store)
+    if args.command == "mcp":
+        from .mcp_server import MemPalaceMCPServer
+
+        MemPalaceMCPServer(store_dir=resolved_store).serve_stdio()
+        return
+
     if args.command == "repair":
         palace = MemoryPalace(store_dir=resolved_store, repair_truncated_tail=True)
         print("✅ MemPalace 事件日誌已檢驗並完成修復！")
@@ -442,7 +459,10 @@ def main():
 
     elif args.command == "find":
         level = ContextLevel(args.level)
-        matches = palace.find(query=args.query, level=level)
+        if args.fts:
+            matches = palace.search_fts(query=args.query, level=level, limit=args.limit)
+        else:
+            matches = palace.find(query=args.query, level=level)
         if args.json:
             print(json.dumps(matches, ensure_ascii=False, indent=2))
             return
@@ -454,7 +474,8 @@ def main():
             return
 
         for idx, m in enumerate(matches, 1):
-            print(f"[{idx}] {m['uri']} ({m['node_type']} / {m['match_field']})")
+            score_tag = f" [BM25={m['score']}]" if "score" in m else ""
+            print(f"[{idx}] {m['uri']} ({m['node_type']} / {m['match_field']}){score_tag}")
             print(f"    摘要: {m['summary']}")
         print(f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         return
